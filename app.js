@@ -65,6 +65,11 @@
     var key = LABELS[code] ? code : "unknown";
     return '<span class="status status-' + key + '"><span aria-hidden="true">' + LABELS[key][0] + "</span>" + esc(label || LABELS[key][1]) + "</span>";
   }
+  // The exporter says which account the page describes (owner 2026-12-03: the live instance).
+  function accountKind() {
+    var e = state.data && state.data.environment;
+    return e === "live" ? "live" : e === "practice" || e === "demo" ? "practice" : null;
+  }
   function byId(list, id) {
     return (list || []).filter(function (x) { return x.id === id; })[0];
   }
@@ -122,7 +127,7 @@
 
     return '<section class="hero">' +
       '<div class="hero-copy">' +
-      '<p class="kicker">Real system on a practice account</p>' +
+      '<p class="kicker">' + (accountKind() === "live" ? "Real system on a small live account" : accountKind() === "practice" ? "Real system on a practice account" : "Real system") + '</p>' +
       "<h1>A data platform you can watch running</h1>" +
       '<p class="lede">' + PRACTICE_NOTE + "</p>" +
       '<p class="sub-lede">The platform is modelled in PostgreSQL. Every number below comes from the running system, with no login and no mock data.</p>' +
@@ -183,7 +188,7 @@
         node("Cloud messaging", "Google Cloud Pub/Sub carries signals. Cloud Storage holds versioned model sets."),
         node("Guardian", "Applies layered risk checks and sizes or rejects each signal.", systemBadge("s3"), "service s3"),
         node("Hand", "Places orders, tracks fills and reconciles with the broker.", systemBadge("s2"), "service s2"),
-        node("Practice account", "A broker practice account. This page shows no balances or positions.")
+        node(accountKind() === "live" ? "Live account" : accountKind() === "practice" ? "Practice account" : "Broker account", (accountKind() === "live" ? "A small real-money broker account." : accountKind() === "practice" ? "A broker practice account." : "Account type not reported.") + " This page shows no balances or positions.")
       ]) +
       connector("Status moves one way, out to this page") +
       lane("How this page gets its data", "Data moves one way. A private job pushes a small file out, and nothing here can connect back in.", [
@@ -767,7 +772,7 @@
       el.innerHTML = state.error ? status("warn", "Could not load live data") : '<span class="dim">Loading live data</span>';
       return;
     }
-    var env = d.environment === "practice" ? "Practice account" : "Account type unknown";
+    var env = d.environment === "live" ? "Live account" : d.environment === "practice" ? "Practice account" : "Account type unknown";
     var market = d.market && d.market.label ? d.market.label : "";
     var bits = [env];
     if (isStale(d)) {

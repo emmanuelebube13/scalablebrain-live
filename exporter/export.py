@@ -31,6 +31,10 @@ from zoneinfo import ZoneInfo
 BRAIN = Path(os.environ.get("SB_BRAIN", r"C:\SB\dev\systems\brain"))
 DATA_CLONE = Path(os.environ.get("SB_LIVE_DATA", r"C:\SB\scalablebrain-live-data"))
 TELEMETRY_URL = "http://127.0.0.1:8050/api/telemetry"
+# Owner 2026-12-03: the public page reflects the live instance. Health is read from its own services.
+PUBLIC_INSTANCE = os.environ.get("SB_LIVE_INSTANCE", "oanda-live-personal")
+INSTANCES_JSON = Path(os.environ.get("SB_INSTANCES_JSON", r"C:\SB\prod\instances\instances.json"))
+LIVE_ACCOUNT_JSON = Path(os.environ.get("SB_LIVE_ACCOUNT_JSON", r"C:\SB\data\artifacts\telemetry\accounts\live.json"))
 LOG_FILE = Path(os.environ.get("SB_LIVE_LOG", r"C:\SB\logs\public_live_export.log"))
 MAX_BYTES = 250_000
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -308,6 +312,112 @@ def fetch_telemetry():
         return None
 
 
+def fetch_json(url):
+    try:
+        with urllib.request.urlopen(url, timeout=8) as response:
+            return json.load(response)
+    except Exception as exc:
+        log.warning("%s unavailable: %s", url, type(exc).__name__)
+        return None
+
+
+def public_instance():
+    """The instance the public page describes (owner 2026-12-03: the live instance), from instances.json."""
+    try:
+        rows = json.loads(INSTANCES_JSON.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        log.warning("instances.json unreadable: %s", type(exc).__name__)
+        return None
+    return next((r for r in rows if isinstance(r, dict) and r.get("key") == PUBLIC_INSTANCE), None)
+
+
+def brain_system(last_h1, market, now):
+    if last_h1 is None:
+        brain = ("unknown", "No hourly data found.")
+    else:
+        age = (now - last_h1).total_seconds() / 3600
+        if not market["open"]:
+            brain = ("closed", "Market closed. New candles resume when it reopens.")
+        elif age <= 2.5:
+            brain = ("ok", "Hourly market data is current.")
+        elif age <= 6:
+            brain = ("warn", "Hourly market data is running late.")
+        else:
+            brain = ("fault", "Hourly market data has stopped updating.")
+    return {"id": "s1", "name": "Brain", "status": brain[0], "detail": brain[1], "as_of": iso(last_h1)}
+
+
+def guardian_system(s3, as_of):
+    if not isinstance(s3, dict):
+        guardian = ("unknown", "No status received.")
+    else:
+        checks = s3.get("checks") or {}
+        passed = bool(checks) and all(v is True for v in checks.values())
+        if s3.get("status") == "ok" and passed:
+            guardian = ("ok", "Risk gate is active and all its checks pass.")
+        else:
+            guardian = ("warn", "Risk gate reports a check that needs attention.")
+    return {"id": "s3", "name": "Guardian", "status": guardian[0], "detail": guardian[1], "as_of": iso(as_of)}
+
+
+def hand_system(s2, as_of):
+    if not isinstance(s2, dict):
+        hand = ("unknown", "No status received.")
+    elif s2.get("downtime_halted"):
+        hand = ("warn", "Paused after downtime until reconciled and resumed.")
+    elif s2.get("status") == "ok" and s2.get("trading_ready") is True:
+        hand = ("ok", "Execution service is running and ready.")
+    else:
+        hand = ("warn", "Execution service is not ready.")
+    return {"id": "s2", "name": "Hand", "status": hand[0], "detail": hand[1], "as_of": iso(as_of)}
+
+
+def parse_time(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        t = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def collect_instance_systems(rec, last_h1, market, now):
+    """Health of one instance straight from its own services. Each as_of is that service's own reading,
+    never the export time. Only states and counts are published: no balances, ids or keys."""
+    port = int(rec["port_base"])
+    s3 = fetch_json(f"http://127.0.0.1:{port + 300}/health")
+    s3_at = None
+    if isinstance(s3, dict) and isinstance(s3.get("heartbeat_age_sec"), (int, float)):
+        s3_at = now - timedelta(seconds=float(s3["heartbeat_age_sec"]))
+    s2 = fetch_json(f"http://127.0.0.1:{port + 2}/health")
+    s2_at = parse_time(s2.get("as_of")) if isinstance(s2, dict) else None
+
+    account_at = None
+    try:
+        account_at = parse_time(json.loads(LIVE_ACCOUNT_JSON.read_text(encoding="utf-8-sig")).get("asOf"))
+    except Exception as exc:
+        log.warning("live account reading unreadable: %s", type(exc).__name__)
+    if account_at is None:
+        tele = ("unknown", "No account reading received.")
+    else:
+        age = (now - account_at).total_seconds()
+        tele = ("ok", "Account readings are current.") if age <= 180 else ("warn", "Account readings are late.")
+
+    systems = [brain_system(last_h1, market, now), guardian_system(s3, s3_at), hand_system(s2, s2_at),
+               {"id": "tele", "name": "Telemetry", "status": tele[0], "detail": tele[1], "as_of": iso(account_at)}]
+
+    gate = None
+    counters = ((s3 or {}).get("metrics") or {}).get("counters") if isinstance(s3, dict) else None
+    if isinstance(counters, dict) and isinstance(counters.get("decisions_rejected_total"), int):
+        # Guardian counts rejections; it does not count size reductions, so that stays absent, not 0.
+        gate = {"rejected": int(counters["decisions_rejected_total"]), "reduced": None}
+
+    environment = "live" if rec.get("instance_type") == "personal_live" else "practice"
+    # This instance publishes no reconciliation verdict yet: absent, not "reconciled".
+    return systems, gate, None, environment
+
+
 def collect_systems(telemetry, last_h1, market, now):
     payloads = (telemetry or {}).get("payloads") or {}
     systems = []
@@ -453,7 +563,12 @@ def build():
     now = datetime.now(timezone.utc)
     market = market_state(now)
     data, research, private_names, last_h1 = collect_database(now)
-    systems, gate, recon, environment = collect_systems(fetch_telemetry(), last_h1, market, now)
+    rec = public_instance()
+    if rec is not None:
+        systems, gate, recon, environment = collect_instance_systems(rec, last_h1, market, now)
+    else:
+        log.warning("instance %s not found: falling back to the publisher snapshot", PUBLIC_INSTANCE)
+        systems, gate, recon, environment = collect_systems(fetch_telemetry(), last_h1, market, now)
     status = {
         "schema": 1,
         "generated_at": iso(now),
